@@ -127,15 +127,17 @@ runs:
 
           OUT="${OUTPUT_FILE}.${EXT}"
           echo "Generating ${FMT} → ${OUT}"
-          syft "$ARTIFACT" --output "${FMT}=${OUT}" --quiet
+          syft scan "$ARTIFACT" -o "${FMT}=${OUT}" --quiet 2>/dev/null \
+            || syft "$ARTIFACT" -o "${FMT}" --quiet > "${OUT}"
           FILES+=("$OUT")
         done
 
-        # Expose all files as output (newline separated)
-        printf '%s\n' "${FILES[@]}" >> "$GITHUB_OUTPUT"
-        echo "sbom-files<<EOF" >> "$GITHUB_OUTPUT"
-        printf '%s\n' "${FILES[@]}" >> "$GITHUB_OUTPUT"
-        echo "EOF" >> "$GITHUB_OUTPUT"
+        # Write multiline output correctly
+        {
+          echo "sbom-files<<EOF"
+          printf '%s\n' "${FILES[@]}"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
 
         # Save file list for subsequent steps
         printf '%s\n' "${FILES[@]}" > /tmp/sbom-files.txt
