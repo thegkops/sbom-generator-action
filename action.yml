@@ -1,0 +1,279 @@
+name: 'SBOM Generator'
+description: 'Generate a Software Bill of Materials with Syft, post a package summary, and attach to GitHub Release.'
+author: 'thegkops'
+
+branding:
+  icon: 'package'
+  color: 'blue'
+
+inputs:
+  artifact:
+    description: |
+      Target to scan:
+        "."                     → current repository (default)
+        "dir:/path/to/dir"      → specific directory
+        "registry:image:tag"    → remote Docker image
+        "docker:image:tag"      → local Docker image
+    required: false
+    default: '.'
+
+  format:
+    description: |
+      SBOM output format(s):
+        "spdx-json"      → SPDX 2.3 JSON (default)
+        "cyclonedx-json" → CycloneDX 1.4 JSON
+        "syft-json"      → Syft native JSON
+        "all"            → generate all three formats
+    required: false
+    default: 'spdx-json'
+
+  output-file:
+    description: 'Base filename for the SBOM (extension added automatically). Default: sbom'
+    required: false
+    default: 'sbom'
+
+  attach-to-release:
+    description: 'Attach SBOM file(s) to the GitHub Release when triggered by a tag push or release event.'
+    required: false
+    default: 'true'
+
+  upload-artifact:
+    description: 'Upload SBOM file(s) as a workflow artifact accessible from the Actions run summary.'
+    required: false
+    default: 'true'
+
+  artifact-retention-days:
+    description: 'Number of days to retain the uploaded artifact.'
+    required: false
+    default: '90'
+
+  syft-version:
+    description: 'Syft version to install (e.g. "v1.0.1"). Defaults to latest stable.'
+    required: false
+    default: 'latest'
+
+  github-token:
+    description: 'GitHub token used to upload release assets. Defaults to GITHUB_TOKEN.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  sbom-files:
+    description: 'Newline-separated paths of all generated SBOM files.'
+    value: ${{ steps.generate.outputs.sbom-files }}
+
+  package-count:
+    description: 'Total number of packages discovered.'
+    value: ${{ steps.summary.outputs.package-count }}
+
+  syft-version:
+    description: 'Installed Syft version.'
+    value: ${{ steps.install-syft.outputs.syft-version }}
+
+runs:
+  using: 'composite'
+  steps:
+
+    # ── 1. Install Syft ───────────────────────────────────────────────────────
+    - name: Install Syft
+      id: install-syft
+      shell: bash
+      run: |
+        if [[ "${{ inputs.syft-version }}" == "latest" ]]; then
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
+            | sh -s -- -b /usr/local/bin
+        else
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
+            | sh -s -- -b /usr/local/bin "${{ inputs.syft-version }}"
+        fi
+        SYFT_VER=$(syft version --output json | python3 -c "import sys,json; print(json.load(sys.stdin)['version'])" 2>/dev/null || syft version | head -1)
+        echo "syft-version=${SYFT_VER}" >> "$GITHUB_OUTPUT"
+        echo "Syft installed: ${SYFT_VER}"
+
+    # ── 2. Generate SBOM ──────────────────────────────────────────────────────
+    - name: Generate SBOM
+      id: generate
+      shell: bash
+      env:
+        ARTIFACT:    ${{ inputs.artifact }}
+        FORMAT:      ${{ inputs.format }}
+        OUTPUT_FILE: ${{ inputs.output-file }}
+      run: |
+        set -euo pipefail
+
+        declare -a FORMATS
+        declare -a FILES
+
+        case "$FORMAT" in
+          all)
+            FORMATS=("spdx-json" "cyclonedx-json" "syft-json")
+            ;;
+          *)
+            FORMATS=("$FORMAT")
+            # Always also generate syft-json for summary (internal use)
+            if [[ "$FORMAT" != "syft-json" ]]; then
+              FORMATS+=("syft-json")
+            fi
+            ;;
+        esac
+
+        for FMT in "${FORMATS[@]}"; do
+          case "$FMT" in
+            spdx-json)      EXT="spdx.json" ;;
+            cyclonedx-json) EXT="cdx.json"  ;;
+            syft-json)      EXT="syft.json" ;;
+            *)              EXT="${FMT}.json" ;;
+          esac
+
+          OUT="${OUTPUT_FILE}.${EXT}"
+          echo "Generating ${FMT} → ${OUT}"
+          syft "$ARTIFACT" --output "${FMT}=${OUT}" --quiet
+          FILES+=("$OUT")
+        done
+
+        # Expose all files as output (newline separated)
+        printf '%s\n' "${FILES[@]}" >> "$GITHUB_OUTPUT"
+        echo "sbom-files<<EOF" >> "$GITHUB_OUTPUT"
+        printf '%s\n' "${FILES[@]}" >> "$GITHUB_OUTPUT"
+        echo "EOF" >> "$GITHUB_OUTPUT"
+
+        # Save file list for subsequent steps
+        printf '%s\n' "${FILES[@]}" > /tmp/sbom-files.txt
+        echo "Generated files:"
+        cat /tmp/sbom-files.txt
+
+    # ── 3. Post step summary ──────────────────────────────────────────────────
+    - name: Post summary
+      id: summary
+      shell: python3 {0}
+      run: |
+        import json
+        import os
+        import sys
+        from pathlib import Path
+        from collections import Counter
+
+        summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null")
+        output_file  = os.environ.get("GITHUB_OUTPUT", "/dev/null")
+        artifact     = "${{ inputs.artifact }}"
+        syft_ver     = "${{ steps.install-syft.outputs.syft-version }}"
+        fmt          = "${{ inputs.format }}"
+
+        # Find the best file to parse (prefer syft-json for richest data)
+        files = [l.strip() for l in Path("/tmp/sbom-files.txt").read_text().splitlines() if l.strip()]
+        syft_file  = next((f for f in files if f.endswith(".syft.json")), None)
+        spdx_file  = next((f for f in files if f.endswith(".spdx.json")), None)
+        cdx_file   = next((f for f in files if f.endswith(".cdx.json")), None)
+
+        packages = []
+        format_label = fmt
+
+        if syft_file and Path(syft_file).exists():
+            data = json.loads(Path(syft_file).read_text())
+            packages = data.get("artifacts", [])
+            format_label = "Syft JSON"
+        elif spdx_file and Path(spdx_file).exists():
+            data = json.loads(Path(spdx_file).read_text())
+            spdx_pkgs = data.get("packages", [])
+            # exclude the root document package
+            packages = [
+                {"name": p.get("name",""), "version": p.get("versionInfo",""), "type": "spdx"}
+                for p in spdx_pkgs
+                if p.get("SPDXID") != "SPDXRef-DOCUMENT"
+            ]
+            format_label = f"SPDX {data.get('spdxVersion','2.3')}"
+        elif cdx_file and Path(cdx_file).exists():
+            data = json.loads(Path(cdx_file).read_text())
+            comps = data.get("components", [])
+            packages = [
+                {"name": c.get("name",""), "version": c.get("version",""), "type": c.get("type","library")}
+                for c in comps
+            ]
+            format_label = f"CycloneDX {data.get('specVersion','1.4')}"
+
+        pkg_count = len(packages)
+        type_counts = Counter(p.get("type", "unknown") for p in packages)
+
+        lines = [
+            "## 📦 SBOM Generated\n",
+            "| Field | Value |",
+            "|-------|-------|",
+            f"| **Packages Found** | `{pkg_count}` |",
+            f"| **Format** | {format_label} |",
+            f"| **Artifact** | `{artifact}` |",
+            f"| **Syft Version** | `{syft_ver}` |",
+            f"| **Files** | {', '.join(f'`{f}`' for f in files)} |",
+            "",
+        ]
+
+        if type_counts:
+            lines += [
+                "### Package Types",
+                "| Type | Count |",
+                "|------|-------|",
+            ]
+            for t, c in sorted(type_counts.items(), key=lambda x: -x[1])[:10]:
+                lines.append(f"| `{t}` | {c} |")
+
+        with open(summary_file, "a") as f:
+            f.write("\n".join(lines) + "\n")
+
+        with open(output_file, "a") as f:
+            f.write(f"package-count={pkg_count}\n")
+
+        print(f"Summary written | packages={pkg_count} types={len(type_counts)}")
+
+    # ── 4. Upload artifact ────────────────────────────────────────────────────
+    - name: Upload SBOM artifact
+      if: inputs.upload-artifact == 'true'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+      with:
+        name: sbom-${{ github.sha }}
+        path: |
+          *.spdx.json
+          *.cdx.json
+          *.syft.json
+        retention-days: ${{ inputs.artifact-retention-days }}
+        if-no-files-found: warn
+
+    # ── 5. Attach to GitHub Release ───────────────────────────────────────────
+    - name: Attach to release
+      if: |
+        inputs.attach-to-release == 'true' &&
+        (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/'))
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        TAG="${GITHUB_REF_NAME}"
+        echo "Attaching SBOM files to release ${TAG}"
+
+        # Only attach the formats the user actually requested (not internal syft-json)
+        FORMAT="${{ inputs.format }}"
+        if [[ "$FORMAT" == "all" ]]; then
+          PATTERN="*.spdx.json *.cdx.json *.syft.json"
+        elif [[ "$FORMAT" == "spdx-json" ]]; then
+          PATTERN="*.spdx.json"
+        elif [[ "$FORMAT" == "cyclonedx-json" ]]; then
+          PATTERN="*.cdx.json"
+        elif [[ "$FORMAT" == "syft-json" ]]; then
+          PATTERN="*.syft.json"
+        else
+          PATTERN="*${FORMAT}*"
+        fi
+
+        # shellcheck disable=SC2086
+        FILES=$(ls $PATTERN 2>/dev/null || true)
+        if [[ -z "$FILES" ]]; then
+          echo "No SBOM files found matching pattern: $PATTERN"
+          exit 0
+        fi
+
+        for FILE in $FILES; do
+          echo "Uploading: $FILE"
+          gh release upload "$TAG" "$FILE" --clobber
+        done
+
+        echo "SBOM files attached to release ${TAG}"

@@ -1,0 +1,65 @@
+name: Test Action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-repo-spdx:
+    name: Test — repo scan (spdx-json)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+
+      - name: Generate SBOM (spdx-json)
+        uses: ./
+        with:
+          artifact: '.'
+          format: 'spdx-json'
+          output-file: 'sbom'
+          attach-to-release: 'false'
+          upload-artifact: 'true'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  test-repo-cyclonedx:
+    name: Test — repo scan (cyclonedx-json)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+
+      - name: Generate SBOM (cyclonedx-json)
+        uses: ./
+        with:
+          artifact: '.'
+          format: 'cyclonedx-json'
+          attach-to-release: 'false'
+          upload-artifact: 'true'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  test-repo-all:
+    name: Test — repo scan (all formats)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+
+      - name: Generate SBOM (all formats)
+        id: sbom
+        uses: ./
+        with:
+          artifact: '.'
+          format: 'all'
+          attach-to-release: 'false'
+          upload-artifact: 'true'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify outputs
+        shell: bash
+        run: |
+          echo "Package count: ${{ steps.sbom.outputs.package-count }}"
+          echo "Syft version: ${{ steps.sbom.outputs.syft-version }}"
+          echo "SBOM files: ${{ steps.sbom.outputs.sbom-files }}"
+          ls -lh *.spdx.json *.cdx.json *.syft.json
